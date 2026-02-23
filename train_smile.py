@@ -26,35 +26,13 @@ import torch.nn as nn
 from project_utils.cluster_and_log_utils import log_accs_from_preds
 from config import exp_root, dino_pretrain_path
 
-from PALM import PALM
-from fantasy import rot_color_perm24
+from FPA import FPA
+from Augmented_transformation import rot_color_perm24
 from PHE import HASHHead, HashCenterManager
 import itertools
 
-class HashCenterManager:
-    """简化版Hash Center管理类"""
-    
-    def __init__(self, num_classes, hash_dim, device, momentum=0.9):
-        self.num_classes = num_classes
-        self.hash_dim = hash_dim
-        self.device = device
-        self.momentum = momentum
-        
-        # 初始化hash centers
-        self.hash_centers = torch.randn(num_classes, hash_dim, device=device)
-        self.hash_centers = torch.sign(self.hash_centers)  # 二值化初始化
-        
-    def update_centers(self, hash_features, labels):
-        """EMA更新hash centers"""
-        with torch.no_grad():
-            for cls in torch.unique(labels):
-                if cls >= self.num_classes:
-                    continue
-                mask = (labels == cls)
-                if mask.sum() > 0:
-                    class_mean = torch.mean(hash_features[mask], dim=0)
-                    self.hash_centers[cls] = (self.momentum * self.hash_centers[cls] + 
-                                            (1 - self.momentum) * class_mean)
+import matplotlib.pyplot as plt
+import pandas as pd
 
 class SupConLoss(torch.nn.Module):
     """Supervised Contrastive Learning: https://arxiv.org/pdf/2004.11362.pdf.
@@ -157,6 +135,77 @@ class ContrastiveLearningViewGenerator(object):
     def __call__(self, x):
         return [self.base_transform(x) for i in range(self.n_views)]
 
+class HashCenterManager:
+    """Maintains per-class hash centers and computes L_BHR (Eq. 9).
+
+    Hash centers are updated after each batch via Exponential Moving Average:
+        c_k  ←  m · c_k  +  (1 − m) · mean_batch(h | y = k)
+
+    The BHR loss penalises any continuous value not in {−1, +1}:
+        L_BHR = (1/KD) Σ_k Σ_d ||c_{k,d}| − 1|
+               + (1/ND) Σ_i Σ_d ||h_{i,d}| − 1|
+    """
+
+    def __init__(self, num_classes: int, hash_dim: int,
+                 device: torch.device, momentum: float = 0.9) -> None:
+        self.num_classes = num_classes
+        self.hash_dim = hash_dim
+        self.device = device
+        self.momentum = momentum
+        # Initialise centers as binary ±1 vectors
+        init = torch.randn(num_classes, hash_dim, device=device)
+        self.hash_centers: torch.Tensor = torch.sign(init)
+
+    # ------------------------------------------------------------------
+    # EMA update
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def update_centers(self, hash_features: torch.Tensor,
+                       labels: torch.Tensor) -> None:
+        """Update hash centers in-place using EMA.
+
+        Args:
+            hash_features: ``[N, hash_dim]`` continuous hash features.
+            labels:        ``[N]`` integer class indices (0-indexed).
+        """
+        for cls_val in torch.unique(labels):
+            cls = cls_val.item()
+            if cls >= self.num_classes:
+                continue
+            mask = labels == cls_val
+            if mask.sum() > 0:
+                class_mean = hash_features[mask].mean(dim=0)
+                self.hash_centers[cls] = (
+                    self.momentum * self.hash_centers[cls]
+                    + (1.0 - self.momentum) * class_mean
+                )
+
+    # ------------------------------------------------------------------
+    # BHR loss  (Eq. 9)
+    # ------------------------------------------------------------------
+    def binary_hash_regularization(
+        self, hash_features: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute L_BHR for the current batch (Eq. 9).
+
+        Args:
+            hash_features: ``[N, hash_dim]`` continuous hash features.
+
+        Returns:
+            Scalar loss tensor.
+        """
+        center_loss = torch.mean(
+            torch.abs(torch.abs(self.hash_centers) - 1.0)
+        )
+        feature_loss = torch.mean(
+            torch.abs(torch.abs(hash_features) - 1.0)
+        )
+        return center_loss + feature_loss
+
+# =============================================================================
+# Hyper-Semantic Space  (Stage 1)
+# =============================================================================
+
 def get_prototypes(args, model, projection_head, labelled_dataset, device):
     rotation_transform, num_augmented = rot_color_perm24()
     args.num_augmented = num_augmented
@@ -168,29 +217,8 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
     class_original_images = {}
     class_augmented_images = {}
     clses = set()
-    
-    # # 根据数据集名称确定解包策略
-    # dataset_unpack_strategy = {
-    #     'food101': 4,      # Food101返回4个值
-    #     'cifar10': 3,      # CIFAR可能返回3个值
-    #     'cifar100': 3,
-    #     'scars': 3,
-    #     'cub': 3,
-    #     'aircraft': 3
-    #     # 可根据需要添加其他数据集
-    # }
-
-    # expected_values = dataset_unpack_strategy.get(args.dataset_name, 3)  # 默认3个值
-    # print(torch.cuda.memory_summary(0))
 
     for batch_data in labelled_dataset:
-        # if expected_values == 4:
-        #     img, cls, uq_idx1, uq_idx2 = batch_data
-        # elif expected_values == 3:
-        #     img, cls, uq_idx = batch_data
-        # else:
-        #     # 通用处理
-        #     img, cls = batch_data[0], batch_data[1]
 
         img, cls = batch_data[0], batch_data[1]
 
@@ -198,7 +226,7 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
             img = img[0]
         if img.dim() == 3:
             img = img.unsqueeze(0)  # [1, C, H, W]
-        # 记录所有合法的cls
+
         if cls in args.train_classes:
             clses.add(cls)
             # 原始图片
@@ -208,10 +236,7 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
 
             # 增强图片
             augmented = rotation_transform(img)  # [N, C, H, W]
-            # print("-" * 80)
-            # print("augmented shape")
-            # print(augmented.shape)
-            # print("-" * 80)
+            
             if cls not in class_augmented_images:
                 class_augmented_images[cls] = []
             class_augmented_images[cls].append(augmented)  # [N, C, H, W]
@@ -219,7 +244,7 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
 
     prototypes = {}
     for cls in class_original_images:
-        # 原始图片特征
+        # Parent prototype
         all_original = torch.cat(class_original_images[cls], dim=0).to(device)  # [num, C, H, W]
         with torch.no_grad():
             features = model(all_original)
@@ -227,8 +252,7 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
             features = torch.nn.functional.normalize(features, dim=-1)
         original_proto = torch.mean(features, dim=0)  # [feat_dim]
 
-        # 增强图片特征
-        # 拼接所有增强图片，保证shape为 [num*N, C, H, W]
+        # Augmented prototype
         N, C, H, W = augmented.shape
         num = len(class_augmented_images[cls])
         all_augmented = torch.cat(class_augmented_images[cls], dim=0)  # [num, N, C, H, W]
@@ -243,35 +267,32 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
             'original': original_proto,
             'augmented': augmented_proto
         }
-    # print(torch.cuda.memory_summary(0))
-
-    # 打印检查
-    # print("-" * 80)
-    # print("known cls", clses)
-    # print("Number of prototype pairs:", len(prototypes))
-    first_cls = list(prototypes.keys())[0]
-    # print(f"Class {first_cls}:")
-    # print("- Original prototype shape:", prototypes[first_cls]['original'].shape)
-    # print("- Augmented prototype shape:", prototypes[first_cls]['augmented'].shape)
-    # print("-" * 80)
 
     return prototypes,clses
 
-def generate_latent_ood_prototypes(prototypes, clses, device, num_ood=10):
-    """
-    生成潜在的OOD原型，通过在不同已知类原型间线性插值。
-    
+def generate_latent_ood_prototypes(
+    prototypes: dict,
+    clses: list,
+    device: torch.device,
+    num_ood: int = 10,
+) -> torch.Tensor:
+    """Synthesise OOD prototypes via cross-class linear interpolation (Eq. 1).
+
+        P^{ood} = λ · P^{par}_i + (1 − λ) · P^{par}_j,  i ≠ j, λ ∈ [0, 1]
+
+    These interpolated prototypes define semantically ambiguous regions that do
+    not belong to any predefined class (Calibrated Subspace, Sec. 3.1).
+
     Args:
-        prototypes: dict, key为类别，value为该类别的原型tensor，形状为[feat_dim]
-        clses: list，已知类别列表
-        device: 设备
-        num_ood: 生成的OOD原型数量
-    
+        prototypes: Per-class prototype dictionary.
+        clses:      Sorted list of seen class indices.
+        device:     Target device.
+        num_ood:    Number of OOD prototypes to synthesise (default 10).
+
     Returns:
-        ood_prototypes: tensor, 形状为[num_ood, feat_dim]
+        Tensor of shape ``[num_ood, feat_dim]``.
     """
     ood_protos = []
-    # 取第一个类别的original prototype的维度
     feat_dim = next(iter(prototypes.values()))['original'].shape[0]
     for _ in range(num_ood):
         i, j = random.sample(clses, 2)
@@ -285,9 +306,23 @@ def generate_latent_ood_prototypes(prototypes, clses, device, num_ood=10):
     ood_prototypes = torch.cat(ood_protos, dim=0)  # [num_ood, feat_dim]
     return ood_prototypes
 
-def get_id_prototype_matrix(prototypes, clses, device, use_augmented=False):
-    """
-    将所有已知类原型组织成矩阵形式
+def get_id_prototype_matrix(
+    prototypes: dict,
+    clses: list,
+    device: torch.device,
+    use_augmented: bool = False,
+) -> torch.Tensor:
+    """Stack all known-class prototypes into a matrix ``[num_classes, D]``.
+
+    Args:
+        prototypes:    Per-class prototype dictionary.
+        clses:         Ordered list of seen class indices.
+        device:        Target device.
+        use_augmented: If True, use augmented prototypes (P^{aug}) instead of
+                       parent prototypes (P^{par}).
+
+    Returns:
+        Tensor of shape ``[num_classes, feat_dim]``.
     """
     proto_list = []
     for cls in clses:
@@ -298,6 +333,46 @@ def get_id_prototype_matrix(prototypes, clses, device, use_augmented=False):
         proto_list.append(proto.unsqueeze(0))
     
     return torch.cat(proto_list, dim=0)  # [num_classes, feat_dim]
+
+# =============================================================================
+# OOD Separation Loss  (Eq. 2)
+# =============================================================================
+
+def ood_separation_loss(
+    features: torch.Tensor,
+    id_prototypes: torch.Tensor,
+    ood_prototypes: torch.Tensor,
+    margin: float = 0.5,
+) -> torch.Tensor:
+    """Margin-based OOD separation loss (Eq. 2).
+
+        L_OOD = (1/B) Σ_i max(0, margin + max_j sim(f_i, p^{ID}_j)
+                                          − min_k sim(f_i, p^{OOD}_k))
+
+    Pulls each sample towards its nearest ID prototype while pushing it away
+    from all OOD prototypes by at least *margin* = 0.5.
+
+    Args:
+        features:       ``[B, D]`` sample embeddings (need not be normalised).
+        id_prototypes:  ``[K, D]`` known-class prototypes.
+        ood_prototypes: ``[M, D]`` interpolated OOD prototypes.
+        margin:         Separation margin (paper default: 0.5).
+
+    Returns:
+        Scalar loss tensor.
+    """
+    features = F.normalize(features, dim=-1)
+    id_prototypes = F.normalize(id_prototypes, dim=-1)
+    ood_prototypes = F.normalize(ood_prototypes, dim=-1)
+
+    sim_id = torch.matmul(features, id_prototypes.T)   # [B, K]
+    sim_ood = torch.matmul(features, ood_prototypes.T)  # [B, M]
+
+    max_sim_id = sim_id.max(dim=1).values   # [B]
+    min_sim_ood = sim_ood.min(dim=1).values  # [B]
+
+    return F.relu(margin + max_sim_id - min_sim_ood).mean()
+
 
 def prototype_margin_ood_loss(features, id_prototypes, ood_prototypes, margin=0.5, similarity='cosine'):
     """
@@ -323,107 +398,6 @@ def prototype_margin_ood_loss(features, id_prototypes, ood_prototypes, margin=0.
     # 大间隔损失：要求与OOD的距离 > 与ID的距离 + margin
     loss = F.relu(margin + max_sim_id - min_sim_ood)
     return loss.mean()
-
-def prototype_orthogonality_loss(id_prototypes, ood_prototypes):
-    """
-    原型正交约束损失：强制OOD原型与已知类原型正交
-    """
-    id_prototypes = F.normalize(id_prototypes, dim=-1)
-    ood_prototypes = F.normalize(ood_prototypes, dim=-1)
-    
-    # 计算点积的绝对值
-    dot_prod = torch.matmul(id_prototypes, ood_prototypes.T).abs()
-    return dot_prod.mean()
-
-def advanced_ood_loss(features, id_prototypes, ood_prototypes, margin=0.5):
-    """
-    高级OOD损失：结合多种约束
-    """
-    # 基础推离损失
-    basic_loss = prototype_margin_ood_loss(features, id_prototypes, ood_prototypes, margin)
-    
-    # 正交约束损失
-    orth_loss = prototype_orthogonality_loss(id_prototypes, ood_prototypes)
-    
-    # 分布分离损失：最大化样本与OOD原型的平均距离
-    features_norm = F.normalize(features, dim=-1)
-    ood_prototypes_norm = F.normalize(ood_prototypes, dim=-1)
-    sim_matrix = torch.matmul(features_norm, ood_prototypes_norm.T)
-    dist_loss = -torch.log(1 - sim_matrix.clamp(max=0.99)).mean()
-    
-    return basic_loss, orth_loss, dist_loss
-
-def latent_ood_loss(features, ood_prototypes, similarity='cosine'):
-    """
-    计算潜在OOD原型辅助损失，鼓励已知类样本远离OOD原型。
-    
-    Args:
-        features: tensor, 已知类样本特征，形状为[batch_size, feat_dim]
-        ood_prototypes: tensor, 潜在OOD原型，形状为[num_ood, feat_dim]
-        similarity: str， 相似度度量，支持'cosine'
-    
-    Returns:
-        loss: tensor, 标量
-    """
-    if similarity == 'cosine':
-        # 计算features与所有OOD原型的余弦相似度，形状 [batch_size, num_ood]
-        sim_matrix = torch.matmul(features, ood_prototypes.T)
-    else:
-        raise NotImplementedError("Only cosine similarity is supported for now.")
-    
-    # 对每个样本，取与所有OOD原型的最大相似度
-    max_sim, _ = torch.max(sim_matrix, dim=1)  # [batch_size]
-    # 计算损失： -log(1 - max_sim)
-    eps = 1e-6  # 防止log(0)
-    loss = -torch.log(1 - max_sim.clamp(max=1 - eps))
-    return loss.mean()
-
-def hash_compact_separation_vectorized(hash_features, labels, alpha=1.0, beta=1.0, margin=2.0):
-    """
-    向量化实现，计算效率更高
-    """
-    device = hash_features.device
-    unique_labels = torch.unique(labels)
-    num_classes = len(unique_labels)
-    
-    if num_classes < 2:
-        return torch.tensor(0.0, device=device)
-    
-    # 创建类别mask矩阵
-    batch_size = hash_features.size(0)
-    label_matrix = labels.unsqueeze(1) == labels.unsqueeze(0)  # [B, B]
-    
-    # 计算所有样本对之间的距离矩阵
-    hash_expanded_1 = hash_features.unsqueeze(1)  # [B, 1, D]
-    hash_expanded_2 = hash_features.unsqueeze(0)  # [1, B, D]
-    distance_matrix = torch.sum((hash_expanded_1 - hash_expanded_2) ** 2, dim=2)  # [B, B]
-    
-    # 类内紧凑损失：同类样本对的平均距离
-    intra_mask = label_matrix & ~torch.eye(batch_size, dtype=torch.bool, device=device)
-    if intra_mask.sum() > 0:
-        intra_loss = (distance_matrix * intra_mask.float()).sum() / intra_mask.sum()
-    else:
-        intra_loss = torch.tensor(0.0, device=device)
-    
-    # 类间分离损失：计算类中心然后计算中心间距离
-    class_centers = []
-    for label in unique_labels:
-        mask = (labels == label)
-        center = torch.mean(hash_features[mask], dim=0)
-        class_centers.append(center)
-    
-    class_centers = torch.stack(class_centers)  # [C, D]
-    center_distances = torch.cdist(class_centers, class_centers, p=2)  # [C, C]
-    
-    # 去除对角线，计算类间分离损失
-    center_mask = ~torch.eye(num_classes, dtype=torch.bool, device=device)
-    inter_distances = center_distances[center_mask]
-    inter_loss = F.relu(margin - inter_distances).mean()
-    
-    # 联合损失
-    total_loss = alpha * intra_loss + beta * inter_loss
-    
-    return total_loss, intra_loss, inter_loss
 
 def get_hash_center_loss(hash_features, labels, center_manager, 
                            alpha=1.0, beta=0.5, gamma=0.1):
@@ -455,7 +429,33 @@ def get_hash_center_loss(hash_features, labels, center_manager,
     return total_loss
 
 def train(projection_head, model, train_loader, test_loader, unlabelled_train_loader, args):
+    """Train the SMILE backbone augmented with our proposed modules.
+
+    Two-stage framework (Fig. 3):
+      Stage 1 — Hyper-Semantic Space: compute prototype pairs (Derived
+                Subspace) and synthesise OOD prototypes (Calibrated Subspace).
+      Stage 2 — Assignment-Driven Hash Learning: FPA soft-assignment (Eq. 8)
+                + BHR binary regularisation (Eq. 9) + OOD separation (Eq. 2).
+
+    Total objective (Eq. 10):
+        L = L_sup + L_reg + α · L_OOD + β · L_BHR + γ · L_FPA
+        α = 0.2, β = 0.2, γ = 0.1  (see Sec. 4.1 and Fig. 4)
+
+    Args:
+        projection_head:       Hash projection head H_h(·).
+        model:                 DINO-pretrained ViT-B/16 backbone.
+        train_loader:          DataLoader for the labelled support set D_S.
+        test_loader:           DataLoader for the held-out test set.
+        unlabelled_train_loader: DataLoader for the unlabelled query set D_Q
+                               (used for on-the-fly evaluation after each epoch).
+        labelled_dataset:      Raw labelled dataset (used to build prototypes).
+        args:                  Experiment arguments (see argparse block below).
+    """
     logger.info("Start training...")
+
+    # ------------------------------------------------------------------ #
+    # Optimiser & cosine learning-rate schedule
+    # ------------------------------------------------------------------ #
     optimizer = SGD(list(projection_head.parameters()) + list(model.parameters()), lr=args.lr, momentum=args.momentum,
                     weight_decay=args.weight_decay)
 
@@ -468,23 +468,31 @@ def train(projection_head, model, train_loader, test_loader, unlabelled_train_lo
     sup_con_crit = SupConLoss()
     best_test_acc_lab = 0
 
+    # ------------------------------------------------------------------ #
+    # Stage 1 — Build Hyper-Semantic Space (prototype pairs)
+    # ------------------------------------------------------------------ #
+    logger.info("Building Hyper-Semantic Space prototype pairs ...")
     prototypes, class_known = get_prototypes(args, model, projection_head, train_dataset.labelled_dataset, device)
-    # 初始化PALM
-    palm = PALM(
+    
+    # ------------------------------------------------------------------ #
+    # Initialise Stage-2 modules
+    # ------------------------------------------------------------------ #
+    # FPA: Flexible Prototype Assignment (Eq. 3–8)
+    FPA = FPA(
             args,
             num_classes=args.num_labeled_classes,
-            prototypes=prototypes,  # 可根据需要暴露为参数
+            prototypes=prototypes,  
             proto_m=args.proto_m,
-            temp=0.1,       # 可根据需要暴露为参数
+            temp=0.1,       
             lambda_pcon=args.lambda_pcon,
             k=args.k,
             feat_dim=args.feat_dim,
-            epsilon=0.05,    # 可根据需要暴露为参数
+            epsilon=0.05,    
             class_known= class_known
             )
-    palm.to(device)
+    FPA.to(device)
 
-    # 初始化Hash Center Manager
+    # BHR: Binary Hash Regularization (Eq. 9)
     hash_center_manager = HashCenterManager(
         num_classes=args.num_labeled_classes,
         hash_dim=args.code_dim,
@@ -492,11 +500,12 @@ def train(projection_head, model, train_loader, test_loader, unlabelled_train_lo
         momentum=0.9
     )
 
-    # 损失权重
-    palm_loss_weight = 0.1  
+    # Loss weights
+    FPA_loss_weight = 0.1  
     ood_margin_weight = 0.2
     hash_center_weight = 0.2  
-
+    margin = 0.5
+    
     for epoch in range(args.epochs):
 
         loss_record = AverageMeter()
@@ -504,72 +513,66 @@ def train(projection_head, model, train_loader, test_loader, unlabelled_train_lo
 
         projection_head.train()
         model.train()
-        id_proto_matrix = get_id_prototype_matrix(prototypes, class_known, device)
-        for batch_idx, batch in enumerate(tqdm(train_loader)):
 
-            if len(batch) == 4:
-                images, class_labels, uq_idxs, _ = batch  # 处理返回4个值的情况（如iNaturalist）
-            elif len(batch) == 3:
-                images, class_labels, uq_idxs = batch     # 处理返回3个值的情况
+        # Refresh ID / OOD prototype matrices each epoch
+        id_proto_matrix = get_id_prototype_matrix(prototypes, class_known, device)
+        
+        for batch_idx, batch in enumerate(tqdm(train_loader)):
+            images, class_labels = batch[0], batch[1]
 
             class_labels = class_labels.to(device)
             images = torch.cat(images, dim=0).to(device)
+            
+            # ---- Forward pass ---------------------------------------- #
             features = model(images)
-
             features, hash_features, variance_features = projection_head(features)
             features = torch.nn.functional.normalize(features, dim=-1)
 
             f1, f2 = [f for f in features.chunk(2)]
+            
+            # ---- L_sup: supervised contrastive loss (SMILE baseline) -- #
             sup_con_feats = torch.cat([f1.unsqueeze(1), f2.unsqueeze(1)], dim=1)
-            # print(sup_con_feats.shape)
             sup_con_labels = class_labels
             sup_con_loss = sup_con_crit(sup_con_feats, labels=sup_con_labels)
             
             reg_loss = (1 - torch.abs(hash_features)).mean()
             
-            # === PALM loss ===
-            # PALM要求输入 [bsz, n_views, feat_dim]，sup_con_feats正好是这个shape
-            palm_loss, palm_loss_dict = palm(sup_con_feats, sup_con_labels)
+            # === FPA loss ===
+            FPA_loss, FPA_loss_dict = FPA(sup_con_feats, sup_con_labels)
             
             # === ood loss===
-            # 生成潜在OOD原型
             ood_prototypes = generate_latent_ood_prototypes(prototypes, class_known, device, num_ood=10)
+            ood_margin_loss = prototype_margin_ood_loss(features, id_proto_matrix, ood_prototypes, margin)
 
-            # 4. 高级OOD损失
-            ood_margin_loss, ood_orth_loss, ood_dist_loss = advanced_ood_loss(
-                features, id_proto_matrix, ood_prototypes, margin=0.5
-            )
-
-            # === Hash紧凑分离约束 ===
+            # ---- L_BHR: Binary Hash Regularization  ------------- #
             h1, h2 = hash_features.chunk(2)
             combined_hash = torch.cat([h1, h2], dim=0)
             combined_labels = torch.cat([sup_con_labels, sup_con_labels], dim=0)
-            
-            # 更新hash centers
             hash_center_manager.update_centers(combined_hash, combined_labels)
-            
-            # === 统一的Hash Center损失 ===
             hash_center_loss = get_hash_center_loss(
                 combined_hash, combined_labels, hash_center_manager,
                 alpha=1.0, beta=0.5, gamma=0.1
             )
 
-            # === 总loss ===
-            loss = sup_con_loss * 1 + reg_loss * 3 
-            loss = loss + palm_loss_weight * palm_loss 
-            loss = loss + ood_margin_weight * ood_margin_loss
-            # loss = loss + hash_center_loss * hash_center_weight
+            # === Total loss ===
+            loss = (
+                sup_con_loss
+                + 3.0 * reg_loss
+                + gamma * fpa_loss
+                + alpha * ood_loss
+                + beta  * bhr_loss
+            )
 
             loss_record.update(loss.item(), class_labels.size(0))
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            # 日志输出
+            
             if batch_idx % 10 == 0:
                 logger.info(
                     f"Epoch [{epoch}/{args.epochs}] Batch [{batch_idx}/{len(labelled_train_loader)}] "
                     f"SupConLoss: {sup_con_loss.item():.4f} | RegLoss: {reg_loss.item():.4f} | "
-                    f"PALMLoss: {palm_loss.item():.4f}  | OODOrth: {ood_orth_loss.item():.4f}"
+                    f"FPALoss: {FPA_loss.item():.4f}  | OODOrth: {ood_orth_loss.item():.4f}"
                     f" | OODMargin: {ood_margin_loss.item():.4f}"
                     f" | hash_loss: {hash_center_loss.item():.4f} | "
                     f"TotalLoss: {loss.item():.4f}"
@@ -579,24 +582,10 @@ def train(projection_head, model, train_loader, test_loader, unlabelled_train_lo
         logger.info('Train Epoch: {} Avg Loss: {:.4f} | Seen Class Acc: {:.4f} '.format(epoch, loss_record.avg,
                                                                                   train_acc_record.avg))
 
-
         with torch.no_grad():
-            eval_results = test_on_the_fly(model, projection_head, unlabelled_train_loader,
-                                         epoch=epoch, save_name='Train ACC Unlabelled', hamming_threshold=1,
-                                         args=args)
-
-        # 记录各个评估函数的结果
-        for eval_func in args.eval_funcs:
-            if eval_func in eval_results:
-                result = eval_results[eval_func]
-                logger.info(f'Epoch {epoch}, Train ACC Unlabelled_{eval_func}: '
-                           f'All {result["all"]:.4f} | Old {result["old"]:.4f} | New {result["new"]:.4f}')
-
-        # 使用v1的结果作为主要指标（向后兼容）
-        main_result = eval_results.get('v1', list(eval_results.values())[0])
-        all_acc = main_result['all']
-        old_acc = main_result['old'] 
-        new_acc = main_result['new']
+            all_acc, old_acc, new_acc = test_on_the_fly(model, projection_head, unlabelled_train_loader,
+                                                    epoch=epoch, save_name='Train ACC Unlabelled',
+                                                    args=args)
 
         # ----------------
         # LOG
@@ -604,15 +593,7 @@ def train(projection_head, model, train_loader, test_loader, unlabelled_train_lo
         args.writer.add_scalar('Loss', loss_record.avg, epoch)
         args.writer.add_scalar('Train Acc Labelled Data', train_acc_record.avg, epoch)
         args.writer.add_scalar('LR', get_mean_lr(optimizer), epoch)
-        args.writer.add_scalar('Loss/PALM', palm_loss.item(), epoch)
-        
-        # 记录所有评估函数的结果到TensorBoard
-        for eval_func in args.eval_funcs:
-            if eval_func in eval_results:
-                result = eval_results[eval_func]
-                args.writer.add_scalar(f'Test_Acc_{eval_func}/All', result['all'], epoch)
-                args.writer.add_scalar(f'Test_Acc_{eval_func}/Old', result['old'], epoch)
-                args.writer.add_scalar(f'Test_Acc_{eval_func}/New', result['new'], epoch)
+        args.writer.add_scalar('Loss/FPA', FPA_loss.item(), epoch)
 
         logger.info(f'Train Epoch: {epoch} Avg Loss: {loss_record.avg:.4f} | Seen Class Acc: {train_acc_record.avg:.4f}')
         logger.info(f'Test Accuracies (v1): All {all_acc:.4f} | Old {old_acc:.4f} | New {new_acc:.4f}')
@@ -633,83 +614,28 @@ def train(projection_head, model, train_loader, test_loader, unlabelled_train_lo
             logger.info(f"projection head saved to {args.model_path[:-3] + f'_proj_head_best.pt'}")
             best_test_acc_lab = old_acc
 
-def collect_features_and_labels(test_loader, model, device):
-    model.eval()
-    all_outputs = []
-    all_labels = []
-    with torch.no_grad():
-        for images, labels, *_ in test_loader:
-            images = images.to(device, non_blocking=True)
-            features = model(images)    # 新：提取768维features！
-            features = features.cpu()
-            all_outputs.append(features)
-            all_labels.append(labels.cpu())
-    all_outputs = torch.cat(all_outputs, dim=0).numpy()
-    all_labels = torch.cat(all_labels, dim=0).numpy()
-    return all_outputs, all_labels
-
-def tsne_all_proto_ood(all_outputs, all_labels, 
-                    # proto_features, proto_labels, 
-                    # ood_features, ood_labels, 
-                    args, epoch, save_path="./TSNE/"):
-    import os
-    import numpy as np
-    import matplotlib.pyplot as plt
-    from sklearn.manifold import TSNE
-    os.makedirs(save_path, exist_ok=True)
-    colors = [
-        '#377eb8', '#e41a1c', '#4daf4a', '#984ea3', '#ff7f00',
-        '#ffff33', '#a65628', '#f781bf', '#999999', '#66c2a5',
-        '#fc8d62', '#8da0cb', '#e78ac3', '#a6d854', '#ffd92f',
-        '#e5c494', '#b3b3b3', '#1b9e77', '#d95f02', '#7570b3'
-    ]
-    class_names = list(args.class_to_idx.keys()) if hasattr(args, 'class_to_idx') else [str(i) for i in np.unique(all_labels)]
-    print(f"all_outputs shape: {all_outputs.shape}")
-    # print(f"proto_features shape: {proto_features.shape}")
-    # print(f"ood_features shape: {ood_features.shape}")
-    # stacked_features = np.concatenate([all_outputs, proto_features, ood_features], axis=0)
-    stacked_features = all_outputs
-    tsne = TSNE(n_components=2, learning_rate='auto', init='random', 
-                perplexity=25, early_exaggeration=10,
-                random_state=epoch)
-    emb = tsne.fit_transform(stacked_features)
-    n_samples = all_outputs.shape[0]
-    plt.figure(figsize=(10, 8))
-    unique_labels = np.unique(all_labels)
-    print(f"unique_labelss shape: {unique_labels.shape}")
-    total = 0
-    for i, label in enumerate(unique_labels):
-        color = colors[i % len(colors)]
-        idxs = np.where(all_labels == label)[0]
-        plt.scatter(emb[idxs,0], emb[idxs,1], c=color, label=str(label), s=24, alpha=1, edgecolor='none')
-        total += len(idxs)
-    print(f"Actually drawn {total} points on figure.")
-    # 原型（略大+黑边）
-    # for i, c in enumerate(colors):
-    #     if i >= len(proto_labels): break
-    #     idx = n_samples + i
-    #     plt.scatter(emb[idx,0], emb[idx,1], c=c, s=22, marker='o', linewidths=1.0, alpha=1.0, zorder=10)
-    # # OOD（略大+黑边+X）
-    # for j in range(n_oods):
-    #     idx = n_samples + n_protos + j
-    #     plt.scatter(emb[idx,0], emb[idx,1], c='#e41a1c', s=24, marker='X', linewidths=1.2, alpha=0.98, label='OOD' if j==0 else None, zorder=20)
-    # plt.legend(ncol=3, fontsize='small', frameon=False)
-    plt.xticks([]); plt.yticks([])
-    for spine in plt.gca().spines.values():
-        spine.set_visible(False)
-    plt.title(f"t-SNE: All Samples (Epoch {epoch})", fontsize=15, pad=10)
-    plt.tight_layout()
-    file_prefix = f"{save_path}/Tsne_all_proto_ood_epoch_{epoch}"
-    plt.savefig(file_prefix + ".png", dpi=300, bbox_inches='tight')
-    plt.savefig(file_prefix + ".svg", dpi=300, bbox_inches='tight')
-    plt.close()
-    np.save(file_prefix + "_embed.npy", stacked_features)
-
-
 def test_on_the_fly(model, projection_head, test_loader,
-                epoch, save_name, hamming_threshold,
+                epoch, save_name, 
                 args):
-    import numpy as np
+    """On-the-fly category discovery via hash-code clustering.
+
+    Each unique binary hash code (sign of the continuous hash feature) is
+    treated as one predicted cluster.  Clustering accuracy (ACC) is then
+    computed by aligning predicted clusters to ground-truth labels via the
+    Hungarian algorithm (implemented inside ``log_accs_from_preds``).
+
+    Args:
+        model:            Backbone encoder.
+        projection_head:  Hash projection head H_h(·).
+        test_loader:      DataLoader over the unlabelled query set D_Q.
+        epoch:            Current epoch index (for logging / TensorBoard).
+        save_name:        Tag for TensorBoard scalar name.
+        args:             Experiment arguments.
+
+    Returns:
+        ``(all_acc, old_acc, new_acc)`` as Python floats (range 0–1).
+    """
+
     model.eval()
     projection_head.eval()
 
@@ -720,16 +646,8 @@ def test_on_the_fly(model, projection_head, test_loader,
     logger.info('Collating features...')
     # First extract all features
     for batch_idx, batch in enumerate(tqdm(test_loader)):
-    # 通用解包处理，适应不同数据集返回值数量的差异
-        if len(batch) == 4:
-            images, label, uq_idx, _ = batch  # 处理返回4个值的情况（如iNaturalist）
-        elif len(batch) == 3:
-            images, label, uq_idx = batch     # 处理返回3个值的情况
-        else:
-            # 兜底处理
-            images, label = batch[0], batch[1]
 
-
+        images, label = batch[0], batch[1]
         images = images.cuda()
 
         # Pass features through base model and then additional learnable transform (linear layer)
@@ -737,72 +655,25 @@ def test_on_the_fly(model, projection_head, test_loader,
         _, feats, _ = projection_head(feats)
 
         feats = torch.nn.functional.normalize(feats, dim=-1)[:, :]
-        print(feats.shape)
 
         all_feats.append(feats.cpu().numpy())
+
+
         targets = np.append(targets, label.cpu().numpy())
         mask = np.append(mask, np.array([True if x.item() in range(len(args.train_classes))
                                          else False for x in label]))
-    
-    # ========== t-SNE 可视化部分 ==========
-    all_feats = np.concatenate(all_feats)
-    if epoch % 2 == 0 and epoch != 0:
-        from sklearn.manifold import TSNE
-        import matplotlib.pyplot as plt
-        import numpy as np
-        import os
+    all_feats = torch.cat(all_feats, dim=0)
 
-        save_path = "./TSNE_on_the_fly/"
-        os.makedirs(save_path, exist_ok=True)
-
-        logger.info("Plotting t-SNE for on-the-fly features...")
-        # t-SNE 降维
-        all_feats_embedded = TSNE(
-            n_components=2,
-            init='pca',
-            learning_rate='auto',
-            perplexity=75,
-            random_state=epoch
-        ).fit_transform(all_feats)
-
-        unique_labels = np.unique(targets)
-        colors = plt.cm.get_cmap('tab20', len(unique_labels))
-
-        plt.figure(figsize=(10, 8))
-        for i, label in enumerate(unique_labels):
-            idxs = np.where(targets == label)[0]
-            plt.scatter(
-                all_feats_embedded[idxs, 0],
-                all_feats_embedded[idxs, 1],
-                c=[colors(i)],
-                label=str(label),
-                s=12
-            )
-        # plt.legend(ncol=4, fontsize='small')
-        tsne_file = f"{save_path}TSNE_epoch_{epoch}.png"
-        tsne_file_svg = f"{save_path}TSNE_epoch_{epoch}.svg"
-        plt.savefig(tsne_file)
-        plt.savefig(tsne_file_svg)
-        plt.close()
-        logger.info(f"t-SNE plot saved to {tsne_file}")
-        # 保存嵌入
-        np.save(f"{save_path}features_epoch_{epoch}.npy", all_feats)
-        np.save(f"{save_path}labels_epoch_{epoch}.npy", targets)
-        logger.info(f"Embeddings and labels saved to {save_path} for epoch {epoch}")
-    # ========== t-SNE 可视化部分 ==========
-    
     # -----------------------
     # On-The-Fly
     # -----------------------
-    
     feats_hash = torch.Tensor(all_feats > 0).float().tolist()
     preds = []
-
-    hash_dict = {}  # 字典用于存储feat_key -> index的映射
-    hash_list = []  # 列表用于存储所有唯一的feat_key
-
+    
+    hash_dict = {}  
+    hash_list = []  
     for feat in feats_hash:
-        feat_key = tuple(int(x) for x in feat)  # 转成tuple方便判等和hash
+        feat_key = tuple(int(x) for x in feat)  
         if feat_key not in hash_dict:
             hash_dict[feat_key] = len(hash_list)
             hash_list.append(feat_key)
@@ -810,33 +681,18 @@ def test_on_the_fly(model, projection_head, test_loader,
     preds = np.array(preds)
     logger.info(f'Epoch {epoch} | Total samples: {len(preds)} | Unique hash codes: {len(hash_dict)}')
 
-    # all_outputs, all_labels = collect_features_and_labels(test_loader, model, device)   # 已经768维
-    # tsne_all_proto_ood(
-    #     all_outputs, all_labels,
-    #     # proto_features, proto_labels,
-    #     # ood_features, ood_labels,
-    #     args, epoch, save_path="./TSNE/"
-    # )   
     # -----------------------
     # EVALUATE
     # -----------------------
-    results = {}
-    for eval_func in args.eval_funcs:
-        # 为每个评估函数计算准确率
-        all_acc, old_acc, new_acc = log_accs_from_preds(y_true=targets, y_pred=preds, mask=mask,
-                                                        T=epoch, eval_funcs=[eval_func], save_name=f'{save_name}_{eval_func}',
-                                                        writer=args.writer)
-        results[eval_func] = {
-            'all': all_acc,
-            'old': old_acc,
-            'new': new_acc
-        }
+    all_acc, old_acc, new_acc = log_accs_from_preds(y_true=targets, y_pred=preds, mask=mask,
+                                                    T=epoch, eval_funcs=args.eval_funcs, save_name=save_name,
+                                                    writer=args.writer)
 
-    return results
+    return all_acc, old_acc, new_acc
 
 def seed_torch(seed):
     random.seed(seed)
-    os.environ['PYTHONHASHSEED'] = str(seed) # 为了禁止hash随机化，使得实验可复现
+    os.environ['PYTHONHASHSEED'] = str(seed) 
     np.random.seed(seed)
     # seed = 1029
     torch.manual_seed(seed)
@@ -846,36 +702,29 @@ def seed_torch(seed):
     torch.backends.cudnn.deterministic = True
 
 def setup_logger(seed=None, log_dir="output", data_name = None):
-    """
-    创建以日期+seed命名的日志文件，同时输出到控制台
-    """
     os.makedirs(log_dir, exist_ok=True)
     
-    # 生成日志文件名：日期_seed格式
     date_str = datetime.now().strftime("%Y-%m-%d")
     if seed is not None:
-        log_filename = f"Arachnida_{date_str}_{data_name}_seed{seed}.log"
+        log_filename = f"fpa_{date_str}_{data_name}_seed{seed}.log"
     else:
-        log_filename = f"Arachnida__{date_str}_{data_name}.log"
+        log_filename = f"fpa_{date_str}_{data_name}.log"
     
     log_path = os.path.join(log_dir, log_filename)
     
     logger = logging.getLogger()
     logger.setLevel(logging.DEBUG)
     
-    # 清理已有handler
     if logger.hasHandlers():
         logger.handlers.clear()
     
-    # 控制台handler - INFO级别
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(logging.INFO)
     console_formatter = logging.Formatter('%(levelname)s - %(message)s')
     console_handler.setFormatter(console_formatter)
     logger.addHandler(console_handler)
     
-    # 文件handler - 所有级别，写入以日期+seed命名的文件
-    file_handler = logging.FileHandler(log_path, mode='w', encoding='utf-8')  # 'w'模式每次运行重新创建
+    file_handler = logging.FileHandler(log_path, mode='w', encoding='utf-8')  
     file_handler.setLevel(logging.DEBUG)
     file_formatter = logging.Formatter(
         '%(asctime)s - %(levelname)s - %(message)s',
@@ -889,63 +738,6 @@ def setup_logger(seed=None, log_dir="output", data_name = None):
     
     return logger
 
-def visualize_prototypes_and_ood(model, projection_head, labelled_dataset, device, epoch, save_dir):
-    model.eval()
-    projection_head.eval()
-
-    from sklearn.manifold import TSNE
-
-    # —— 1. 构建原始、增强和 OOD 原型 —— #
-    # 从已有函数复用 get_prototypes 和 generate_latent_ood_prototypes
-    prototypes, class_list = get_prototypes(args, model, projection_head, labelled_dataset, device)
-    id_proto_orig = torch.stack([prototypes[c]['original'] for c in class_list])      # [C, D]
-    id_proto_pair = torch.stack([torch.cat([
-        prototypes[c]['original'].unsqueeze(0),
-        prototypes[c]['augmented'].unsqueeze(0)
-    ], dim=0).view(-1,)] for c in class_list).view(-1, projection_head.code_dim)  # [2C, D]
-    ood_protos = generate_latent_ood_prototypes(prototypes, class_list, device, num_ood=10)  # [M, D]
-
-    # 采样所有原型向量
-    emb_orig = id_proto_orig.cpu().numpy()
-    emb_pair = id_proto_pair.cpu().numpy()
-    emb_ood  = ood_protos.cpu().numpy()
-
-    # —— 2. 准备三组数据 for t-SNE —— #
-    data_sets = {
-        'Original Prototypes': emb_orig,
-        'Prototype Pairs':     emb_pair,
-        'After Adding OOD':    np.vstack([emb_pair, emb_ood])
-    }
-
-    # —— 3. 对每组做 t-SNE 并绘图 —— #
-    for name, data in data_sets.items():
-        tsne = TSNE(n_components=2, perplexity= max(5, min(30, len(data)//3)),
-                    random_state=epoch)
-        emb2d = tsne.fit_transform(data)
-
-        plt.figure(figsize=(6,6))
-        if name == 'Original Prototypes':
-            plt.scatter(emb2d[:,0], emb2d[:,1],
-                        c=range(len(class_list)), cmap='tab10', s=60)
-        elif name == 'Prototype Pairs':
-            # 前 C 点为 original，后 C 点为 augmented
-            C = len(class_list)
-            plt.scatter(emb2d[:C,0], emb2d[:C,1], marker='o',
-                        c=range(C), cmap='tab10', s=60, label='original')
-            plt.scatter(emb2d[C:,0], emb2d[C:,1], marker='^',
-                        c=range(C), cmap='tab10', s=60, label='augmented')
-        else:  # After Adding OOD
-            C2 = emb_pair.shape[0]
-            plt.scatter(emb2d[:C2,0], emb2d[:C2,1],
-                        c='gray', marker='o', s=50, alpha=0.6, label='proto pairs')
-            plt.scatter(emb2d[C2:,0], emb2d[C2:,1],
-                        c='red', marker='x', s=80, label='OOD protos')
-
-        plt.title(f"{name} t-SNE (Epoch {epoch})")
-        plt.legend(loc='best', fontsize='small')
-        plt.tight_layout()
-        plt.savefig(f"{save_dir}/tsne_{name.replace(' ', '_')}_ep{epoch}.png")
-        plt.close()
 
 if __name__ == "__main__":
 
@@ -980,24 +772,25 @@ if __name__ == "__main__":
     parser.add_argument('--contrast_unlabel_only', type=str2bool, default=False)
 
     parser.add_argument('--n_protos', type=int, default=10, help='Number of prototypes per class')
-    parser.add_argument('--palm_weight', type=float, default=1.0, help='Weight for PALM loss')
+    parser.add_argument('--FPA_weight', type=float, default=1.0, help='Weight for FPA loss')
     parser.add_argument('--epsilon', type=float, default=0.05, help='Regularization for Sinkhorn-Knopp')
     parser.add_argument('--top_k', type=int, default=5, help='Top-K pruning for soft assignments')
 
-    parser.add_argument('--cache_size', type=int, default=6, help='PALM: cache size')
-    parser.add_argument('--lambda_pcon', type=float, default=1.0, help='PALM: proto contrastive loss weight')
-    parser.add_argument('--proto_m', type=float, default=0.999, help='PALM: EMA momentum')
-    parser.add_argument('--k', type=int, default=5, help='PALM: top-k for prototype update')
+    parser.add_argument('--cache_size', type=int, default=6, help='FPA: cache size')
+    parser.add_argument('--lambda_pcon', type=float, default=1.0, help='FPA: proto contrastive loss weight')
+    parser.add_argument('--proto_m', type=float, default=0.999, help='FPA: EMA momentum')
+    parser.add_argument('--k', type=int, default=5, help='FPA: top-k for prototype update')
     parser.add_argument('--save_path', type=str, default='checkpoints/model.pt')
-    parser.add_argument('--method', type=str, default='topk-palm')
+    parser.add_argument('--method', type=str, default='topk-FPA')
     parser.add_argument('--subclassname', type=str, default='Animalia', help='options: cifar10, cifar100, scars')
 
-    logger = setup_logger()
-        # ----------------------
-        # Multiple Runs
-        # ----------------------
-    for run in range(0, 10):
+    # parser.add_argument('--assignment_mode', type=str, default='soft', choices=['soft', 'hard'])
 
+    logger = setup_logger()
+    # ----------------------
+    # Multiple Runs
+    # ----------------------
+    for run in range(0, 10):
         # ----------------------
         # INIT
         # ----------------------
@@ -1006,9 +799,6 @@ if __name__ == "__main__":
         args = parser.parse_args()
         device = torch.device('cuda:0')
         args = get_class_splits(args)
-        print("seed:")
-        print(random_seed)
-        # 为每个run创建独立的日志
         logger = setup_logger(seed=random_seed, log_dir="output", data_name = args.dataset_name)
 
         args.num_labeled_classes = len(args.train_classes)
@@ -1043,7 +833,6 @@ if __name__ == "__main__":
             args.num_mlp_layers = 3
             args.code_dim = 12
             args.mlp_out_dim = None
-
 
             # ----------------------
             # HOW MUCH OF BASE MODEL TO FINETUNE
@@ -1095,18 +884,7 @@ if __name__ == "__main__":
                                    out_dim=args.mlp_out_dim, nlayers=args.num_mlp_layers, code_dim=args.code_dim, class_num=args.num_labeled_classes)
         projection_head.to(device)
 
-        # 调用可视化
-        # visualize_prototypes_and_ood(
-        #     model, projection_head,
-        #     labelled_dataset=train_dataset.labelled_dataset,
-        #     device=device,
-        #     epoch=20,
-        #     save_dir='/tsne_visuals'
-        # )
-
         # ----------------------
         # TRAIN
         # ----------------------
         train(projection_head, model, labelled_train_loader, test_loader, unlabelled_train_loader, args)
-
-        

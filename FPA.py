@@ -2,9 +2,9 @@ import torch.nn as nn
 import torch
 import torch.nn.functional as F
    
-class PALM(nn.Module):
+class FPA(nn.Module):
     def __init__(self, args, num_classes=10, prototypes=None, proto_m=0.99, temp=0.1, lambda_pcon=1, k=0,feat_dim=128, epsilon=0.05, class_known=None):
-        super(PALM, self).__init__()
+        super(FPA, self).__init__()
         self.num_classes = num_classes
         self.temp = temp  # temperature scaling
         self.n_views = args.n_views
@@ -21,14 +21,7 @@ class PALM(nn.Module):
         self.n_protos = 2
         self.proto_m = proto_m
         self.class_known = class_known
-        
-        # print("-" * 80)
-        # print("n_protos in PALM")
-        # print(self.n_protos)
-        # print("feat_dim in PALM")
-        # print(feat_dim)
-        # print("-" * 80)
-        # self.register_buffer("protos", torch.rand(self.n_protos,feat_dim))
+
         proto_list = []
         for cls in sorted(prototypes.keys()):
             proto_list.append(prototypes[cls]['original'].unsqueeze(0))
@@ -46,23 +39,12 @@ class PALM(nn.Module):
         return self
         
     def sinkhorn(self, features):
-        # print("-" * 80)
-        # print("sinkhorn")
-        # # print(self.protos)
-        # print(self.protos.shape)
-        # print("-" * 80)
-        # print("features")
-        # print(features.shape)
-        # print("-" * 80)
         out = torch.matmul(features, self.protos.detach().T)
             
         Q = torch.exp(out.detach() / self.epsilon).t()# Q is K-by-B for consistency with notations from our paper
         B = Q.shape[1]  # number of samples to assign
         K = Q.shape[0] # how many prototypes
-        # print("-" * 80)
-        # print(f"B= {B}")
-        # print(f"K= {K}")
-        # print("-" * 80)
+        
         # make the matrix sums to 1
         sum_Q = torch.sum(Q)
         if torch.isinf(sum_Q):
@@ -91,7 +73,6 @@ class PALM(nn.Module):
 
         Q = self.sinkhorn(features)  # [B, n_protos]
 
-        # 展平标签
         targets = targets.view(-1, 1).repeat(1, self.n_views).view(-1)  # [bsz * n_views]
 
         update_mask = torch.zeros_like(Q)  # [B, 2 * num_known_classes]
@@ -101,7 +82,6 @@ class PALM(nn.Module):
                 update_mask[i, local_idx * 2] = 1
                 update_mask[i, local_idx * 2 + 1] = 1
             else:
-                # 如果是未知类，跳过（不参与 EMA / MLE loss）
                 continue
 
         Q_masked = Q * update_mask
@@ -135,22 +115,17 @@ class PALM(nn.Module):
         device = self.protos.device
         protos = F.normalize(self.protos, dim=1)  # [2*C, feat_dim]
 
-        # 构造 2 个视图下的原型标签（每两个原型来自同一类）
         proto_labels = torch.arange(len(self.class_known)).repeat_interleave(2).to(device)  # [2*C]
         mask = torch.eq(proto_labels.unsqueeze(0), proto_labels.unsqueeze(1)).float()  # [2*C, 2*C]
 
-        # 计算对比损失
         anchor_dot_contrast = torch.div(torch.matmul(protos, protos.T), 0.5)  # [2*C, 2*C]
 
-        # 避免数值爆炸
         logits_max, _ = torch.max(anchor_dot_contrast, dim=1, keepdim=True)
         logits = anchor_dot_contrast - logits_max.detach()
 
-        # 去掉对自己自身的比较
         logits_mask = 1 - torch.eye(len(proto_labels), device=device)
         mask *= logits_mask
 
-        # 计算 log-softmax
         exp_logits = torch.exp(logits) * logits_mask
         log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True) + 1e-12)
 
