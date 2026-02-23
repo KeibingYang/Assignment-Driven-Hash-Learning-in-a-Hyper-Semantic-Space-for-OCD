@@ -1,9 +1,8 @@
 # Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery
 
-This repository contains the official PyTorch implementation of:
+> **On-the-fly Category Discovery (OCD) aims to dynamically identify both known and emerging unknown categories from streaming data, using supervision from only a limited set of labeled classes. Despite recent progress, our empirical analysis reveals fundamental limitations: existing methods suffer from cascading feature-to-hash degradation and severe space monopolization by known classes, fundamentally hindering novel category discovery. To address these coupled challenges, we introduce a principled two-stage framework. We first construct a \textbf{Hyper-Semantic Space} with dual geometric subspaces: a \textbf{Derived Subspace} employing parent–derived prototype augmentation to capture intra-class diversity and enhance inter-class discrimination, and a \textbf{Calibrated Subspace} synthesized through cross-prototype interpolation to impose distributional constraints and prevent representational collapse. Within this geometrically-constrained space, we perform \textbf{Assignment-Driven Hash Learning}, where \textbf{\underline{F}lexible \underline{P}rototype \underline{A}ssignment (FPA)} models intra-class variations and enhances inter-class separation, alongside \textbf{\underline{B}inary \underline{H}ash \underline{R}egularization (BHR) }to enforce compact and discriminative hash representations. Our framework serves as a plug-and-play module, consistently improving state-of-the-art OCD methods across fine-grained benchmarks.** 
 
-> **“Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery”**  
-> *CVPR 2025 (Camera Ready).*
+> **“Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery” CVPR 2026**  
 
 Our method targets the **On-the-fly Category Discovery (OCD)** setting, where the model is trained only on a labeled support set of known classes and must dynamically discover and recognize both known and novel categories from a streaming query set.
 
@@ -24,17 +23,11 @@ We first construct a **Hyper-Semantic Space** consisting of two complementary su
 
 1. **Derived Subspace**  
    For each known class \(c\), we build a **parent–derived prototype pair** \((P^{par}_c, P^{aug}_c)\):
-   - \(P^{par}_c\): prototype of original images.
-   - \(P^{aug}_c\): prototype of augmented images.
 
    This subspace explicitly models fine-grained **intra-class diversity** and provides a structured semantic basis for soft prototype assignments.
 
 2. **Calibrated Subspace**  
    To prevent known classes from monopolizing the embedding space and to reserve capacity for novel categories, we synthesize **out-of-distribution (OOD)** prototypes via cross-class interpolation:
-
-   \[
-   P^{ood} = \lambda P^{par}_i + (1 - \lambda) P^{par}_j,\quad i \neq j,\; \lambda \in [0, 1].
-   \]
 
    These interpolated prototypes define **semantically ambiguous regions** that regularize global space usage and act as a buffer for emerging unknown classes.
 
@@ -61,10 +54,6 @@ This flexible assignment mitigates the limitations of hard one-hot prototype map
 - We maintain **hash centers** for each class in the hash space.
 - BHR encourages both continuous hash features \(h_i\) and hash centers \(c_k\) to be close to discrete binary values in \(\{-1, +1\}\):
 
-\[
-L_{\text{BHR}} = \frac{1}{KD} \sum_{k,d} \bigl\lVert\,|c_{k,d}| - 1\,\bigr\rVert
-+ \frac{1}{ND} \sum_{i,d} \bigl\lVert\,|h_{i,d}| - 1\,\bigr\rVert.
-\]
 
 This regularization produces compact and discriminative hash codes that are robust to small perturbations.
 
@@ -73,11 +62,6 @@ This regularization produces compact and discriminative hash codes that are robu
 ### 1.3 Overall Objective
 
 For the SMILE+Ours variant, the training objective is:
-
-\[
-L = L_{\text{sup}} + L_{\text{reg}}
-+ \alpha L_{\text{OOD}} + \beta L_{\text{BHR}} + \gamma L_{\text{FPA}},
-\]
 
 where:
 
@@ -115,3 +99,12 @@ A typical structure of this repository is as follows:
 ├── vision_transformer.py         # ViT-B/16 backbone and HASHHead definition
 ├── FPA.py                        # Flexible Prototype Assignment module
 └── Augmented_transformation.py   # rot_color_perm24: prototype-level augmentations
+
+## Requirements
+- python 3.8
+- CUDA 10.2
+- PyTorch 1.10.0
+- torchvision 0.11.1
+
+## Data & Pre-trained Weights
+You may refer to this [repo](https://github.com/sgvaze/generalized-category-discovery) to download the datasets and pre-trained model weights as we followed most of the settings in **Generalized Category Discovery**.
