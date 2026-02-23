@@ -1,3 +1,5 @@
+"""Train the SMILE backbone augmented with our proposed modules."""
+
 import argparse
 import os
 import random
@@ -180,28 +182,6 @@ class HashCenterManager:
                     + (1.0 - self.momentum) * class_mean
                 )
 
-    # ------------------------------------------------------------------
-    # BHR loss  (Eq. 9)
-    # ------------------------------------------------------------------
-    def binary_hash_regularization(
-        self, hash_features: torch.Tensor
-    ) -> torch.Tensor:
-        """Compute L_BHR for the current batch (Eq. 9).
-
-        Args:
-            hash_features: ``[N, hash_dim]`` continuous hash features.
-
-        Returns:
-            Scalar loss tensor.
-        """
-        center_loss = torch.mean(
-            torch.abs(torch.abs(self.hash_centers) - 1.0)
-        )
-        feature_loss = torch.mean(
-            torch.abs(torch.abs(hash_features) - 1.0)
-        )
-        return center_loss + feature_loss
-
 # =============================================================================
 # Hyper-Semantic Space  (Stage 1)
 # =============================================================================
@@ -375,58 +355,43 @@ def ood_separation_loss(
 
 
 def prototype_margin_ood_loss(features, id_prototypes, ood_prototypes, margin=0.5, similarity='cosine'):
-    """
-    多原型大间隔推离损失：确保所有样本远离OOD区域
-    """
+
     if similarity == 'cosine':
         features = F.normalize(features, dim=-1)
         id_prototypes = F.normalize(id_prototypes, dim=-1)
         ood_prototypes = F.normalize(ood_prototypes, dim=-1)
         
-        # 计算与已知类原型的相似度
         sim_id = torch.matmul(features, id_prototypes.T)  # [B, K]
-        # 计算与OOD原型的相似度
         sim_ood = torch.matmul(features, ood_prototypes.T)  # [B, M]
     else:
         raise NotImplementedError("Only cosine similarity supported")
     
-    # 每个样本与最相似的已知类原型的相似度
     max_sim_id, _ = torch.max(sim_id, dim=1)  # [B]
-    # 每个样本与最不相似的OOD原型的相似度
     min_sim_ood, _ = torch.min(sim_ood, dim=1)  # [B]
     
-    # 大间隔损失：要求与OOD的距离 > 与ID的距离 + margin
     loss = F.relu(margin + max_sim_id - min_sim_ood)
     return loss.mean()
 
 def get_hash_center_loss(hash_features, labels, center_manager, 
                            alpha=1.0, beta=0.5, gamma=0.1):
     """
-    统一的Hash Center损失函数
-    
     Args:
-        hash_features: [batch_size, hash_dim] 连续hash特征
-        labels: [batch_size] 类别标签
-        center_manager: HashCenterManager实例
-        alpha: 类内紧凑权重
-        beta: 类间分离权重  
-        gamma: 二值化约束权重
+        hash_features: [batch_size, hash_dim] Continuous hash features
+        labels: [batch_size] 
+        center_manager: HashCenterManager instance
+        gamma: Weight
     
     Returns:
-        total_loss: 统一的hash center损失
+        hash loss
     """
     centers = center_manager.hash_centers
     device = hash_features.device
 
-    # 二值化约束损失 - 鼓励hash centers和features接近±1[1]
     binary_center_loss = torch.mean(torch.abs(torch.abs(centers) - 1.0))
     binary_feature_loss = torch.mean(torch.abs(torch.abs(hash_features) - 1.0))
     binary_loss = binary_center_loss + binary_feature_loss
     
-    # 统一损失[1]
-    total_loss = gamma * binary_loss
-    
-    return total_loss
+    return gamma * binary_loss
 
 def train(projection_head, model, train_loader, test_loader, unlabelled_train_loader, args):
     """Train the SMILE backbone augmented with our proposed modules.
