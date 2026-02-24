@@ -87,3 +87,6 @@ A typical structure of this repository is as follows:
 ---
 ## Data & Pre-trained Weights
 You may refer to this [repo](https://github.com/sgvaze/generalized-category-discovery) to download the datasets and pre-trained model weights as we followed most of the settings in **Generalized Category Discovery**.
+
+
+
