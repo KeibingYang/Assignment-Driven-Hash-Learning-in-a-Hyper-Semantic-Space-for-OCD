@@ -175,9 +175,6 @@ def init_experiment(args, runner_name=None, exp_id=None):
 
     args.writer.add_hparams(hparam_dict=hparam_dict, metric_dict={})
 
-    print(runner_name)
-    print(args)
-
     return args
 
 

@@ -1,89 +1,86 @@
 # Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery
 
-> **“Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery” CVPR 2026**  
+This repository provides the implementation of **Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery**.
 
- <img src="pipeline-final.png" width="800"/> 
+<p align="center">
+  <img src="pipeline-final.png" width="800"/>
+</p>
 
-> **On-the-fly Category Discovery (OCD) aims to dynamically identify both known and emerging unknown categories from streaming data, using supervision from only a limited set of labeled classes. Despite recent progress, our empirical analysis reveals fundamental limitations: existing methods suffer from cascading feature-to-hash degradation and severe space monopolization by known classes, fundamentally hindering novel category discovery. To address these coupled challenges, we introduce a principled two-stage framework. We first construct a Hyper-Semantic Space with dual geometric subspaces: a Derived Subspace employing parent–derived prototype augmentation to capture intra-class diversity and enhance inter-class discrimination, and a Calibrated Subspace synthesized through cross-prototype interpolation to impose distributional constraints and prevent representational collapse. Within this geometrically-constrained space, we perform Assignment-Driven Hash Learning, where Flexible Prototype Assignment (FPA) models intra-class variations and enhances inter-class separation, alongside Binary Hash Regularization (BHR) to enforce compact and discriminative hash representations. Our framework serves as a plug-and-play module, consistently improving state-of-the-art OCD methods across fine-grained benchmarks.** 
+## Overview
 
-Our method targets the **On-the-fly Category Discovery (OCD)** setting, where the model is trained only on a labeled support set of known classes and must dynamically discover and recognize both known and novel categories from a streaming query set.
+**On-the-Fly Category Discovery (OCD)** aims to identify both known and emerging novel categories from streaming data, given supervision from only a limited set of labelled classes. In this setting, the model must preserve discrimination on known classes while maintaining enough representational flexibility to separate unseen categories.
 
-We identify two fundamental limitations of existing hash-based OCD methods:
+Our method addresses two common issues in hash-based OCD pipelines:
 
-- **Cascading degradation from features to hash codes**, which amplifies small feature perturbations into severe hash instability and category fragmentation.
-- **Monopolization of the representation space by known classes**, which squeezes novel categories into peripheral or overlapping regions, preventing distinct cluster formation.
+- **Feature-to-hash degradation**, where small perturbations in feature space can be amplified after binarization and lead to unstable category assignments.
+- **Representation-space monopolization by known classes**, where known categories occupy most of the embedding space and leave limited room for emerging novel classes.
 
-To address these issues, we propose a **two-stage plug-and-play framework** that can be seamlessly integrated into existing OCD baselines such as SMILE and PHE.
+To alleviate these issues, we introduce a **two-stage framework** built on top of the existing SMILE-style training pipeline.
 
----
+## Method Summary
 
-## 1. Method Overview
+### 1. Hyper-Semantic Space
 
-### 1.1 Hyper-Semantic Space
+We first construct a **Hyper-Semantic Space** with two complementary components:
 
-We first construct a **Hyper-Semantic Space** consisting of two complementary subspaces:
+- **Derived Subspace**: for each known class, we build prototype pairs from original and augmented samples to model intra-class diversity.
+- **Calibrated Subspace**: we synthesize interpolated OOD prototypes across classes to regularize the global feature layout and reserve space for novel categories.
 
-1. **Derived Subspace**  
-   For each known class \(c\), we build a **parent–derived prototype pair** \((P^{par}_c, P^{aug}_c)\):
+This stage provides a more stable semantic structure before hash learning.
 
-   This subspace explicitly models fine-grained **intra-class diversity** and provides a structured semantic basis for soft prototype assignments.
+### 2. Assignment-Driven Hash Learning
 
-2. **Calibrated Subspace**  
-   To prevent known classes from monopolizing the embedding space and to reserve capacity for novel categories, we synthesize **out-of-distribution (OOD)** prototypes via cross-class interpolation:
+On top of the Hyper-Semantic Space, we perform assignment-driven hash optimization with two main modules:
 
-   These interpolated prototypes define **semantically ambiguous regions** that regularize global space usage and act as a buffer for emerging unknown classes.
+- **Flexible Prototype Assignment (FPA)** for soft prototype-based assignment and improved class separation.
+- **Binary Hash Regularization (BHR)** for constraining continuous hash features and class centers toward compact binary representations.
 
-We further impose a margin-based separation loss \(L_{\text{OOD}}\) that pulls features towards in-distribution (ID) prototypes while pushing them away from OOD prototypes.
-
----
-
-### 1.2 Assignment-Driven Hash Learning
-
-Within the Hyper-Semantic Space, we perform **Assignment-Driven Hash Learning** composed of two key components.
-
-#### Flexible Prototype Assignment (FPA)
-
-- Each class maintains **\(K = 2\)** prototypes on the hypersphere.
-- We model sample–prototype relations using a mixture of von Mises–Fisher (vMF) distributions and obtain **soft assignment weights** via Sinkhorn-Knopp normalization.
-- FPA jointly optimizes:
-  - A **soft MLE term** for intra-class compactness.
-  - A **prototype contrastive term** for inter-class separation at the prototype level.
-
-This flexible assignment mitigates the limitations of hard one-hot prototype mapping and better captures intra-class variations in OCD.
-
-#### Binary Hash Regularization (BHR)
-
-- We maintain **hash centers** for each class in the hash space.
-- BHR encourages both continuous hash features \(h_i\) and hash centers \(c_k\) to be close to discrete binary values in \(\{-1, +1\}\):
-
-
-This regularization produces compact and discriminative hash codes that are robust to small perturbations.
-
-## 2. Repository Structure
-
-A typical structure of this repository is as follows:
-
-```text
-.
-├── train_smile_camera_ready.py   # Main training & evaluation script (SMILE+Ours)
-├── config.py                     # Global configuration and path settings
-├── data/
-│   ├── augmentations.py          # Data augmentation utilities
-│   └── get_datasets.py           # Dataset loading and split generation
-├── project_utils/
-│   ├── general_utils.py          # init_experiment, str2bool, get_mean_lr, etc.
-│   ├── cluster_utils.py          # AverageMeter and clustering utilities
-│   └── cluster_and_log_utils.py  # log_accs_from_preds and evaluation metrics
-├── vision_transformer.py         # ViT-B/16 backbone and HASHHead definition
-├── FPA.py                        # Flexible Prototype Assignment module
-└── Augmented_transformation.py   # rot_color_perm24: prototype-level augmentations
+These components are integrated into the training objective while preserving the original backbone and dataset-loading workflow.
 
 ## Requirements
-- python 3.8
+
+- Python 3.8
 - CUDA 10.2
 - PyTorch 1.10.0
 - torchvision 0.11.1
 
----
-## Data & Pre-trained Weights
-You may refer to this [repo](https://github.com/sgvaze/generalized-category-discovery) to download the datasets and pre-trained model weights as we followed most of the settings in **Generalized Category Discovery**.
+## Dataset Preparation
+
+All dataset roots, split paths, pretrained weights, and experiment output paths should be configured in:
+
+```python
+config.py
+```
+
+The repository keeps the existing dataset-loading structure under `data/`. Please prepare the datasets according to the paths expected by the corresponding dataset scripts.
+
+## Training
+
+A minimal training example is provided in:
+
+```bash
+bash train.sh
+```
+
+You can also run the main entry directly:
+
+```bash
+python train_smile.py --dataset_name cub --base_model vit_dino
+```
+
+For other datasets, update the dataset-related arguments and make sure the corresponding paths in `config.py` are set correctly.
+
+## Repository Structure
+
+```text
+.
+├── train_smile.py              # Main training and evaluation entry
+├── train.sh                    # Minimal training example
+├── config.py                   # Dataset roots, pretrained weights, output paths
+├── data/                       # Dataset definitions and split utilities
+├── project_utils/              # Logging, evaluation, and helper utilities
+├── vision_transformer.py       # Vision Transformer backbone and related modules
+├── FPA.py                      # Flexible Prototype Assignment module
+├── PHE.py                      # Hash-related components
+└── Augmented_transformation.py # Prototype augmentation utilities
+```

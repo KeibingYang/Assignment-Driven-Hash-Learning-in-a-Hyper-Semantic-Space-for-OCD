@@ -190,7 +190,7 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
     rotation_transform, num_augmented = rot_color_perm24()
     args.num_augmented = num_augmented
 
-    # 添加这两行：临时设置为eval模式避免BatchNorm错误
+    # Temporarily switch to eval mode to avoid BatchNorm issues
     model.eval()
     projection_head.eval()
 
@@ -209,12 +209,12 @@ def get_prototypes(args, model, projection_head, labelled_dataset, device):
 
         if cls in args.train_classes:
             clses.add(cls)
-            # 原始图片
+            # Original images
             if cls not in class_original_images:
                 class_original_images[cls] = []
             class_original_images[cls].append(img)  # [1, C, H, W]
 
-            # 增强图片
+            # Augmented images
             augmented = rotation_transform(img)  # [N, C, H, W]
             
             if cls not in class_augmented_images:
@@ -678,7 +678,7 @@ def setup_logger(seed=None, log_dir="output", data_name = None):
     log_path = os.path.join(log_dir, log_filename)
     
     logger = logging.getLogger()
-    logger.setLevel(logging.DEBUG)
+    logger.setLevel(logging.INFO)
     
     if logger.hasHandlers():
         logger.handlers.clear()
@@ -690,7 +690,7 @@ def setup_logger(seed=None, log_dir="output", data_name = None):
     logger.addHandler(console_handler)
     
     file_handler = logging.FileHandler(log_path, mode='w', encoding='utf-8')  
-    file_handler.setLevel(logging.DEBUG)
+    file_handler.setLevel(logging.INFO)
     file_formatter = logging.Formatter(
         '%(asctime)s - %(levelname)s - %(message)s',
         datefmt='%Y-%m-%d %H:%M:%S'
@@ -698,7 +698,6 @@ def setup_logger(seed=None, log_dir="output", data_name = None):
     file_handler.setFormatter(file_formatter)
     logger.addHandler(file_handler)
     
-    logger.info(f"Log file created: {log_path}")
     logger.info(f"Seed: {seed}")
     
     return logger

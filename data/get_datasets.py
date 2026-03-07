@@ -103,7 +103,7 @@ def get_class_splits(args):
         else:
             use_ssb_splits = False
 
-    # 定义图像预处理transforms（参照您的示例）
+    # Define image preprocessing transforms
     mean = (0.485, 0.456, 0.406)
     std = (0.229, 0.224, 0.225)
     
@@ -230,23 +230,23 @@ def get_class_splits(args):
     
     elif args.dataset_name == 'inaturalist':
 
-        # iNaturalist 各 super-category 中，默认使用 Animalia
+        # Default to Animalia for iNaturalist super-categories
         subclass = getattr(args, 'subclassname', 'Animalia')
         args.subclassname = subclass
-        # 根据 super-category 映射到类别数
+        # Map each super-category to the number of classes
         cls_num_map = {
             'Amphibia': 144,
             'Animalia': 178,
             'Arachnida': 114,
             'Actinopterygii': 369,
             'Aves': 1258,
-            'Chromista': 0,   # 若需支持，可自行补
+            'Chromista': 0,
             'Fungi': 321,
             'Insecta': 2031,
             'Mammalia': 234,
             'Mollusca': 262,
             'Plantae': 2917,
-            'Protozoa': 0,    # 若需支持，可自行补
+            'Protozoa': 0,
             'Reptilia': 284,
         }
         total = cls_num_map.get(subclass, None)

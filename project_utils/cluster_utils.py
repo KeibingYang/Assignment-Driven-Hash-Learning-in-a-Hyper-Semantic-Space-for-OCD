@@ -22,7 +22,6 @@ import time
 def evaluate_clustering(y_true, y_pred):
 
     start = time.time()
-    print('Computing metrics...')
     if len(set(y_pred)) < 1000:
         acc = cluster_acc(y_true.astype(int), y_pred.astype(int))
     else:
@@ -31,8 +30,6 @@ def evaluate_clustering(y_true, y_pred):
     nmi = nmi_score(y_true, y_pred)
     ari = ari_score(y_true, y_pred)
     pur = purity_score(y_true, y_pred)
-    print(f'Finished computing metrics {time.time() - start}...')
-
     return acc, nmi, ari, pur
 
 
@@ -50,7 +47,7 @@ def cluster_acc(y_true, y_pred, return_ind=False):
     y_true = y_true.astype(int)
     assert y_pred.size == y_true.size
     if len(y_pred) == 0 or len(y_true) == 0:
-        return 0.0  # 如果没有数据，返回0准确率
+        return 0.0
     D = max(y_pred.max(), y_true.max()) + 1
     w = np.zeros((D, D), dtype=int)
     for i in range(y_pred.size):
@@ -94,10 +91,6 @@ def mixed_eval(targets, preds, mask):
                                                          nmi_score(targets, preds), \
                                                          ari_score(targets, preds)
 
-        print('Unlabelled Classes Test acc {:.4f}, nmi {:.4f}, ari {:.4f}'
-              .format(unlabelled_acc, unlabelled_nmi, unlabelled_ari))
-
-        # Also return ratio between labelled and unlabelled examples
         return (unlabelled_acc, unlabelled_nmi, unlabelled_ari), mask.mean()
 
     else:
