@@ -1,6 +1,6 @@
 # Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery
 
-This repository provides the implementation of **Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery**.
+This repository provides the official implementation of **Assignment-Driven Hash Learning in a Hyper-Semantic Space for On-the-Fly Category Discovery**.
 
 <p align="center">
   <img src="pipeline-final.png" width="800"/>
@@ -8,34 +8,34 @@ This repository provides the implementation of **Assignment-Driven Hash Learning
 
 ## Overview
 
-**On-the-Fly Category Discovery (OCD)** aims to identify both known and emerging novel categories from streaming data, given supervision from only a limited set of labelled classes. In this setting, the model must preserve discrimination on known classes while maintaining enough representational flexibility to separate unseen categories.
+**On-the-Fly Category Discovery (OCD)** aims to recognize both known categories and emerging novel categories from streaming data, given supervision from only a limited set of labelled classes. In this setting, the model must preserve discrimination on known classes while retaining enough flexibility to separate previously unseen categories.
 
-Our method addresses two common issues in hash-based OCD pipelines:
+Existing hash-based OCD methods often suffer from two coupled issues:
 
-- **Feature-to-hash degradation**, where small perturbations in feature space can be amplified after binarization and lead to unstable category assignments.
-- **Representation-space monopolization by known classes**, where known categories occupy most of the embedding space and leave limited room for emerging novel classes.
+- **Feature-to-hash degradation**, where small perturbations in feature space are amplified after binarization and lead to unstable category assignments.
+- **Representation-space monopolization by known classes**, where known categories occupy most of the embedding space and leave insufficient room for emerging novel categories.
 
-To alleviate these issues, we introduce a **two-stage framework** built on top of the existing SMILE-style training pipeline.
+To address these limitations, we introduce a two-stage framework that can be integrated into the existing SMILE-style training pipeline with minimal structural changes.
 
-## Method Summary
+## Method
 
 ### 1. Hyper-Semantic Space
 
-We first construct a **Hyper-Semantic Space** with two complementary components:
+We first construct a **Hyper-Semantic Space** with two complementary subspaces:
 
 - **Derived Subspace**: for each known class, we build prototype pairs from original and augmented samples to model intra-class diversity.
 - **Calibrated Subspace**: we synthesize interpolated OOD prototypes across classes to regularize the global feature layout and reserve space for novel categories.
 
-This stage provides a more stable semantic structure before hash learning.
+This stage provides a more stable semantic structure before the hash learning stage.
 
 ### 2. Assignment-Driven Hash Learning
 
-On top of the Hyper-Semantic Space, we perform assignment-driven hash optimization with two main modules:
+On top of the Hyper-Semantic Space, we perform assignment-driven hash optimization with two main components:
 
 - **Flexible Prototype Assignment (FPA)** for soft prototype-based assignment and improved class separation.
 - **Binary Hash Regularization (BHR)** for constraining continuous hash features and class centers toward compact binary representations.
 
-These components are integrated into the training objective while preserving the original backbone and dataset-loading workflow.
+Together, these modules improve both representational stability and novel-category discoverability while preserving the original training workflow.
 
 ## Requirements
 
@@ -53,6 +53,10 @@ config.py
 ```
 
 The repository keeps the existing dataset-loading structure under `data/`. Please prepare the datasets according to the paths expected by the corresponding dataset scripts.
+
+## Data & Pre-trained Weights
+
+You may refer to this [repo](https://github.com/sgvaze/generalized-category-discovery) to download the datasets and pre-trained model weights, as this codebase follows the general setup used in **Generalized Category Discovery**.
 
 ## Training
 
